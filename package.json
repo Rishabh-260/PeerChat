@@ -1,0 +1,20 @@
+{
+  "name": "peerchat",
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev": "npm run build:contracts && concurrently -k -n api,web -c blue,green \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "npm --workspace @peerchat/api run dev",
+    "dev:web": "npm --workspace @peerchat/web run dev",
+    "build": "npm run build:contracts && npm run db:generate && npm run build --workspace @peerchat/api && npm run build --workspace @peerchat/web",
+    "build:contracts": "npm run build --workspace @peerchat/contracts",
+    "typecheck": "npm run build:contracts && npm run typecheck --workspace @peerchat/contracts && npm run typecheck --workspace @peerchat/api && npm run typecheck --workspace @peerchat/web",
+    "test": "npm run test --workspaces --if-present",
+    "db:generate": "npm --workspace @peerchat/api run db:generate",
+    "db:migrate": "npm --workspace @peerchat/api run db:migrate"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.3"
+  }
+}

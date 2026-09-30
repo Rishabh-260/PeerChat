@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+.env
+.env.*
+!.env.example
+apps/api/prisma/*.db
+apps/api/prisma/*.db-journal
+.vercel/
+.DS_Store

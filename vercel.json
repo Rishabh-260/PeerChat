@@ -1,0 +1,5 @@
+{
+  "buildCommand": "npm run build:contracts && npm run build --workspace @peerchat/web",
+  "outputDirectory": "apps/web/dist",
+  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+}
