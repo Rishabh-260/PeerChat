@@ -3,7 +3,7 @@ services:
     name: peerchat-api
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build && npm --workspace @peerchat/api run db:deploy
+    buildCommand: npm ci --include=dev && npm run build && npm --workspace @peerchat/api run db:deploy
     startCommand: npm --workspace @peerchat/api run start
     healthCheckPath: /health
     envVars:
