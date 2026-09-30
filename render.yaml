@@ -2,7 +2,7 @@ services:
   - type: web
     name: peerchat-api
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm ci && npm run build
     startCommand: npm --workspace @peerchat/api run start
     preDeployCommand: npm --workspace @peerchat/api run db:deploy
