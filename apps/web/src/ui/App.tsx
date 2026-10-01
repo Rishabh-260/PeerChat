@@ -63,6 +63,8 @@ export default function App() {
       },
       onSocketMessage: (message) => {
         if (selectedRef.current?.id !== message.conversationId) return;
+        const latency = Date.now() - new Date(message.createdAt).getTime();
+        console.log(`📊 [Metrics] Socket.IO Fallback Latency: ${latency}ms`);
         setMessages((old) => old.some((m) => m.id === message.id) ? old : [...old, message]);
         void loadConversations();
       },
@@ -85,6 +87,8 @@ export default function App() {
       },
       onEnvelope: (conversationId, fromUserId, envelope) => {
         if (envelope.type === "chat" && envelope.message.senderId === fromUserId && selectedRef.current?.id === conversationId) {
+          const latency = Date.now() - new Date(envelope.message.createdAt).getTime();
+          console.log(`⚡ [Metrics] WebRTC P2P Latency: ${latency}ms`);
           setMessages((old) => old.some((message) => message.id === envelope.message.id) ? old : [...old, { ...envelope.message, delivery: "P2P" }]);
           void loadConversations();
         }
