@@ -194,7 +194,7 @@ export default function App() {
     const targetIds = conversation.memberIds.filter((memberId) => memberId !== user.id);
     setCompose(""); setAppError("");
     setMessages((old) => [...old, optimistic]);
-    const sent = new Set<string>();
+    const sent = meshRef.current?.send(conversation.id, targetIds, { type: "chat", message: optimistic }) ?? new Set<string>();
     try {
       const { message } = await api<{ message: ChatMessage }>(`/conversations/${conversation.id}/messages`, { method: "POST", body: JSON.stringify({ id, text }) });
       setMessages((old) => old.map((item) => item.id === id ? message : item));
