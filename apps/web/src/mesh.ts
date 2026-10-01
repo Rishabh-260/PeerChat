@@ -1,7 +1,7 @@
 import type { ChatMessage, RtcEnvelope, SignalingPayload } from "@peerchat/contracts";
 import { rtcEnvelopeSchema } from "@peerchat/contracts";
 import { io, type Socket } from "socket.io-client";
-import { API_URL } from "./api";
+import { API_URL, getSessionToken } from "./api";
 import { encodeBytes } from "./transfer";
 
 type Peer = { pc: RTCPeerConnection; channel?: RTCDataChannel; conversationId: string; userId: string; pendingCandidates: RTCIceCandidateInit[] };
@@ -21,7 +21,7 @@ export class PeerMesh {
   constructor(userId: string, callbacks: Callbacks) {
     this.userId = userId;
     this.callbacks = callbacks;
-    this.socket = io(import.meta.env.VITE_SOCKET_URL ?? API_URL, { withCredentials: true, reconnection: true, reconnectionDelayMax: 10000 });
+    this.socket = io(import.meta.env.VITE_SOCKET_URL ?? API_URL, { auth: { token: getSessionToken() }, reconnection: true, reconnectionDelayMax: 10000 });
     this.socket.on("connect", () => callbacks.onStatus(true));
     this.socket.on("disconnect", () => callbacks.onStatus(false));
     this.socket.on("rtc:signal", (payload: { conversationId: string; fromUserId: string; signal: SignalingPayload }) => void this.onSignal(payload));
@@ -31,7 +31,7 @@ export class PeerMesh {
     this.socket.on("conversation:members", (payload: { conversationId: string; memberIds: string[] }) => callbacks.onMembers(payload.conversationId, payload.memberIds));
     this.socket.on("conversation:revoked", (payload: { conversationId: string; reason: "removed" | "archived" }) => { this.leave(payload.conversationId); callbacks.onRevoked(payload.conversationId, payload.reason); });
     this.socket.on("connect", () => { for (const [conversationId, peerIds] of this.joined) void this.join(conversationId, peerIds); });
-    this.ready = fetch(`${API_URL}/api/ice-config`, { credentials: "include" }).then((res) => res.json()).then((data) => { this.iceServers = data.iceServers ?? []; }).catch(() => {});
+    this.ready = fetch(`${API_URL}/api/ice-config`, { headers: { Authorization: `Bearer ${getSessionToken() ?? ""}` } }).then((res) => res.json()).then((data) => { this.iceServers = data.iceServers ?? []; }).catch(() => {});
   }
 
   private key(conversationId: string, userId: string) { return `${conversationId}:${userId}`; }

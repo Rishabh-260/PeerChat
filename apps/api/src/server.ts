@@ -41,7 +41,7 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 });
 
 io.use((socket, next) => {
-  const user = tokenFromHeader(socket.handshake.headers.cookie);
+  const user = tokenFromHeader(socket.handshake.headers.cookie, socket.handshake.auth?.token);
   if (!user) return next(new Error("Unauthorized"));
   socket.data.user = user;
   next();

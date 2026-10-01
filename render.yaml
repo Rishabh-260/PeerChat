@@ -17,8 +17,6 @@ services:
         generateValue: true
       - key: CLIENT_ORIGIN
         sync: false
-      - key: COOKIE_DOMAIN
-        sync: false
       - key: CLOUDINARY_CLOUD_NAME
         sync: false
       - key: CLOUDINARY_API_KEY

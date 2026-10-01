@@ -7,9 +7,8 @@ export const COOKIE_NAME = "peerchat_session";
 export interface AuthUser { id: string; email: string; displayName: string }
 declare global { namespace Express { interface Request { user?: AuthUser } } }
 
-export function setSession(res: Response, user: AuthUser) {
-  const token = jwt.sign(user, env.jwtSecret, { expiresIn: "7d", issuer: "peerchat" });
-  res.cookie(COOKIE_NAME, token, { httpOnly: true, secure: env.nodeEnv === "production", sameSite: env.nodeEnv === "production" ? "none" : "lax", domain: env.cookieDomain, path: "/", maxAge: 7 * 24 * 60 * 60 * 1000 });
+export function createSessionToken(user: AuthUser) {
+  return jwt.sign(user, env.jwtSecret, { expiresIn: "7d", issuer: "peerchat" });
 }
 
 export function readSession(token?: string): AuthUser | null {
@@ -18,13 +17,15 @@ export function readSession(token?: string): AuthUser | null {
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction) {
-  const token = parseCookie(req.headers.cookie ?? "")[COOKIE_NAME];
+  const bearer = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+  const token = bearer ?? parseCookie(req.headers.cookie ?? "")[COOKIE_NAME];
   const user = readSession(token);
   if (!user) return res.status(401).json({ error: "Sign in to continue." });
   req.user = user;
   next();
 }
 
-export function tokenFromHeader(cookieHeader?: string) {
+export function tokenFromHeader(cookieHeader?: string, bearerToken?: unknown) {
+  if (typeof bearerToken === "string") return readSession(bearerToken);
   return readSession(cookieHeader ? parseCookie(cookieHeader)[COOKIE_NAME] : undefined);
 }

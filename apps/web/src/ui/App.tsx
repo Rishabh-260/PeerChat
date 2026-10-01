@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowDownToLine, ArrowLeft, Check, ChevronDown, CircleHelp, File, FilePlus2, Files, Hash, LogOut, MessageCircle, Paperclip, Plus, Search, Send, Settings, ShieldCheck, Users, X } from "lucide-react";
 import { allowedUploadMimeTypes, type ChatMessage, type Conversation, type PublicUser, type RtcEnvelope } from "@peerchat/contracts";
-import { api } from "../api";
+import { api, clearSessionToken, setSessionToken } from "../api";
 import { PeerMesh } from "../mesh";
 import { decodeChunks } from "../transfer";
 
 type Attachment = { id: string; conversationId: string; uploaderId: string; storage: "PEER" | "CLOUDINARY"; name: string; mimeType: string; size: number; createdAt: string; localUrl?: string; progress?: number };
 type TimelineEntry = { kind: "message"; item: ChatMessage } | { kind: "attachment"; item: Attachment };
-type MeResponse = { user: PublicUser };
+type MeResponse = { user: PublicUser; token?: string };
 const bytesLabel = (size: number) => size < 1024 * 1024 ? `${Math.ceil(size / 1024)} KB` : `${(size / 1024 / 1024).toFixed(1)} MB`;
 const initial = (name: string) => (name.trim()[0] ?? "?").toUpperCase();
 
@@ -169,12 +169,14 @@ export default function App() {
     try {
       const path = authMode === "login" ? "/auth/login" : "/auth/register";
       const body = authMode === "login" ? { email: form.get("email"), password: form.get("password") } : { email: form.get("email"), password: form.get("password"), displayName: form.get("displayName") };
-      const result = await api<MeResponse>(path, { method: "POST", body: JSON.stringify(body) }); setUser(result.user);
+      const result = await api<MeResponse>(path, { method: "POST", body: JSON.stringify(body) });
+      if (result.token) setSessionToken(result.token);
+      setUser(result.user);
     } catch (error) { setAuthError(error instanceof Error ? error.message : "Unable to sign in."); }
     finally { setBusy(false); }
   }
 
-  async function signOut() { await api("/auth/logout", { method: "POST" }).catch(() => {}); setUser(null); setSelected(null); setConversations([]); }
+  async function signOut() { await api("/auth/logout", { method: "POST" }).catch(() => {}); clearSessionToken(); setUser(null); setSelected(null); setConversations([]); }
   async function createGroup() {
     const name = window.prompt("Name your group"); if (!name) return;
     try { const data = await api<{ conversation: any }>("/conversations/group", { method: "POST", body: JSON.stringify({ name }) }); await loadConversations(); selectConversation(data.conversation); }

@@ -6,7 +6,7 @@ import path from "node:path";
 import { ZodError } from "zod";
 import { attachmentRequestSchema, attachmentSchema, groupSchema, loginSchema, messageSchema, registerSchema } from "@peerchat/contracts";
 import { prisma } from "./db.js";
-import { requireAuth, setSession, type AuthUser } from "./auth.js";
+import { createSessionToken, requireAuth, type AuthUser } from "./auth.js";
 import { cloudinary, cloudinaryReady } from "./cloudinary.js";
 import { env } from "./env.js";
 import { isAllowedUpload, MAX_FILE_BYTES, MAX_GROUP_MEMBERS, normalizedDirectKey } from "./policy.js";
@@ -35,8 +35,7 @@ apiRouter.post("/auth/register", authLimiter, async (req, res) => {
   if (exists) return res.status(409).json({ error: "An account with this email already exists." });
   const user = await prisma.user.create({ data: { email, displayName: parsed.data.displayName, passwordHash: await bcrypt.hash(parsed.data.password, 12) } });
   const sessionUser = safeUser(user);
-  setSession(res, sessionUser);
-  return res.status(201).json({ user: sessionUser });
+  return res.status(201).json({ user: sessionUser, token: createSessionToken(sessionUser) });
 });
 
 apiRouter.post("/auth/login", authLimiter, async (req, res) => {
@@ -45,14 +44,10 @@ apiRouter.post("/auth/login", authLimiter, async (req, res) => {
   const user = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() } });
   if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) return res.status(401).json({ error: "Email or password is incorrect." });
   const sessionUser = safeUser(user);
-  setSession(res, sessionUser);
-  return res.json({ user: sessionUser });
+  return res.json({ user: sessionUser, token: createSessionToken(sessionUser) });
 });
 
-apiRouter.post("/auth/logout", (_req, res) => {
-  res.clearCookie("peerchat_session", { httpOnly: true, secure: env.nodeEnv === "production", sameSite: env.nodeEnv === "production" ? "none" : "lax", domain: env.cookieDomain, path: "/" });
-  res.status(204).end();
-});
+apiRouter.post("/auth/logout", (_req, res) => res.status(204).end());
 apiRouter.get("/auth/me", requireAuth, (req, res) => res.json({ user: req.user }));
 apiRouter.get("/users", requireAuth, async (req, res) => {
   const q = String(req.query.q ?? "").trim().slice(0, 80);

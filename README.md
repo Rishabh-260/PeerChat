@@ -19,7 +19,7 @@ PeerChat is a portfolio chat app that prefers direct browser-to-browser delivery
 4. Build shared types and launch both apps with `npm run dev`.
 5. Open http://localhost:5173 and create accounts in two separate browser profiles to try a direct chat or a group.
 
-The API listens on port 4000 and the Vite client on 5173. The client sends credentials to the API; local development uses host-only cookies.
+The API listens on port 4000 and the Vite client on 5173. The client uses a short-lived bearer token for REST and Socket.IO authentication, so the frontend and backend can run on separate hosting domains.
 
 ## Configuration
 
@@ -27,7 +27,7 @@ The API needs `DATABASE_URL` (Neon pooled URL) and `DIRECT_URL` (Neon direct URL
 
 Set `STUN_URLS` and `TURN_URLS` as comma-separated ICE URLs. For production TURN, set `TURN_SHARED_SECRET` to the secret configured for a TURN REST API compatible service. The API issues one-hour, user-scoped credentials; do not expose the shared secret to the browser.
 
-The browser uses `VITE_API_URL` and `VITE_SOCKET_URL`. Production uses a custom domain with the app and API on sibling subdomains (for example, `app.example.com` and `api.example.com`) so secure, same-site session cookies work.
+The browser uses `VITE_API_URL` and `VITE_SOCKET_URL`. Set both to the API origin. The token is stored in `sessionStorage` and sent in the `Authorization` header or Socket.IO auth payload. This supports separate Vercel and Render domains; protect the frontend against cross-site scripting because JavaScript can access session storage.
 
 ## Product behavior
 
@@ -44,7 +44,7 @@ The browser uses `VITE_API_URL` and `VITE_SOCKET_URL`. Production uses a custom 
 3. Configure a managed TURN REST API service. STUN-only mode is useful for development but cannot connect every NAT/firewall combination.
 4. Deploy the API as a Render web service from the repo root. Build with `npm ci && npm run build`, start with `npm --workspace @peerchat/api run start`, and configure the required secrets. The blueprint runs `prisma migrate deploy` before a deployment.
 5. Deploy the repository root as the Vercel project root; `vercel.json` builds the Vite workspace and publishes `apps/web/dist`. Set `VITE_API_URL` and `VITE_SOCKET_URL` to the Render API custom domain.
-6. Configure `app` and `api` DNS subdomains under one domain; set `CLIENT_ORIGIN` to the exact Vercel/custom app origin and `COOKIE_DOMAIN` to the parent domain.
+6. Set Render `CLIENT_ORIGIN` to the exact Vercel production origin (for example, `https://peerchat.vercel.app`). Set Vercel `VITE_API_URL` and `VITE_SOCKET_URL` to the Render API origin. No shared custom domain or `COOKIE_DOMAIN` is required.
 
 See [the architecture note](docs/architecture.md) for event flow, boundaries, and known limitations.
 
