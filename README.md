@@ -1,6 +1,10 @@
 # PeerChat
 
-PeerChat is a portfolio chat app that prefers direct browser-to-browser delivery for live messages and files. Express, Socket.IO, Neon Postgres, and Cloudinary provide identity, signaling, durable text history, and offline file fallback.
+PeerChat connects browsers over WebRTC for live text and file sharing in conversations of up to four people. Express saves text in PostgreSQL, Socket.IO handles signaling and message fallback, and optional Cloudinary storage keeps files available when peers are offline.
+
+![Group chat with four connected peers and a shared file](docs/group-chat.png)
+
+[Sign-in screen](docs/sign-in.webp) · [Mobile chat](docs/mobile-chat.png) · [Architecture and demo](docs/architecture.md)
 
 ## Stack
 
@@ -14,16 +18,18 @@ PeerChat is a portfolio chat app that prefers direct browser-to-browser delivery
 ## Run locally
 
 1. Install Node.js 20+ and PostgreSQL/Neon, then run `npm install` from this repository root.
-2. Copy `.env.example` into `apps/api/.env` and `apps/web/.env`. Fill in `DATABASE_URL`, `DIRECT_URL`, and a random `JWT_SECRET`. Cloudinary and TURN values are optional for local development; without them, live P2P works on networks where ICE can establish a direct connection.
-3. Generate Prisma and apply the initial schema: `npm run db:generate`, then `npm run db:migrate`.
+2. Copy the API section of `.env.example` to `apps/api/.env` and the two `VITE_` entries to `apps/web/.env`. Fill in `DATABASE_URL`, `DIRECT_URL`, and a random `JWT_SECRET` on the server. Cloudinary and TURN are optional for local development. Direct channels work where ICE can establish a connection.
+3. Run `npm run db:generate` and then `npm run db:deploy -w apps/api` to generate the Prisma client and apply the checked-in migrations.
 4. Build shared types and launch both apps with `npm run dev`.
 5. Open http://localhost:5173 and create accounts in two separate browser profiles to try a direct chat or a group.
 
-The API listens on port 4000 and the Vite client on 5173. The client uses a short-lived bearer token for REST and Socket.IO authentication, so the frontend and backend can run on separate hosting domains.
+The API listens on port 4000 and the Vite client on 5173. The client uses a seven-day bearer token for REST and Socket.IO authentication, so the frontend and backend can run on separate hosting domains.
 
 ## Configuration
 
 The API needs `DATABASE_URL` (Neon pooled URL) and `DIRECT_URL` (Neon direct URL for migrations), `JWT_SECRET`, `CLIENT_ORIGIN`, and `PORT`. For Cloudinary fallback set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`, `CLOUDINARY_UPLOAD_PRESET`, and optionally `CLOUDINARY_FOLDER`.
+
+If PostgreSQL connections on port 5432 time out, set `NEON_WEBSOCKETS=true` in `apps/api/.env` for Neon. Keep both Neon connection strings unchanged. The API will use secure WebSockets on port 443. The npm migration scripts connect Prisma to Neon through a temporary loopback relay over the same transport. Run `npm run db:status -w apps/api` to verify migration status. Leave this setting off for local PostgreSQL or standard TCP connections.
 
 Set `STUN_URLS` and `TURN_URLS` as comma-separated ICE URLs. For production TURN, set `TURN_SHARED_SECRET` to the secret configured for a TURN REST API compatible service. The API issues one-hour, user-scoped credentials; do not expose the shared secret to the browser.
 
@@ -32,9 +38,9 @@ The browser uses `VITE_API_URL` and `VITE_SOCKET_URL`. Set both to the API origi
 ## Product behavior
 
 - Direct chats and groups of up to four members are supported. The limit keeps the initial P2P mesh small.
-- The sender renders a pending message and sends it over any open WebRTC data channel immediately while the same client-generated message ID is persisted through Express. If a peer channel is not open, Socket.IO fallback runs after persistence; offline members load it from message history.
-- Files up to 25 MB are sent through WebRTC when all recipients are online and connected. Otherwise the client uses a signed Cloudinary upload. Peer-only files are session-only; Cloudinary files remain downloadable through a short-lived URL after a membership check.
-- File MIME types are allowlisted in `apps/api/src/policy.ts`. This is a usability and basic risk filter, not malware scanning.
+- Open chats use WebRTC for live text. The client collects peer receipts for up to 500 ms and posts the message to Express. The server saves it and uses Socket.IO for recipients without a receipt. Offline members can load saved history. A failed save can be retried with the original ID.
+- Files up to 25 MB travel in 12 KB binary WebRTC frames when all recipients are connected. Otherwise the client uses a signed Cloudinary upload. Direct files are temporary. Cloudinary files remain downloadable through a short-lived URL after a membership check.
+- Both sides use the file limits and MIME type allowlist in `packages/contracts/src/index.ts`. This filter does not scan file contents.
 - WebRTC data channels use browser DTLS encryption. This app is not end-to-end encrypted for stored text: the API/database hold canonical message history.
 
 ## Deployment
@@ -46,7 +52,9 @@ The browser uses `VITE_API_URL` and `VITE_SOCKET_URL`. Set both to the API origi
 5. Deploy the repository root as the Vercel project root; `vercel.json` builds the Vite workspace and publishes `apps/web/dist`. Set `VITE_API_URL` and `VITE_SOCKET_URL` to the Render API custom domain.
 6. Set Render `CLIENT_ORIGIN` to the exact Vercel production origin (for example, `https://peerchat.vercel.app`). Set Vercel `VITE_API_URL` and `VITE_SOCKET_URL` to the Render API origin. No shared custom domain or `COOKIE_DOMAIN` is required.
 
-See [the architecture note](docs/architecture.md) for event flow, boundaries, and known limitations.
+Deploy the API and frontend together. This version changes signaling and the file protocol. Refresh open tabs after deployment. No database schema changes are needed for existing installations.
+
+See [the architecture walkthrough](docs/architecture.md) for event flow, demo steps, local measurements and limitations. The [artwork note](docs/artwork.md) records the sign-in illustration source.
 
 ## Quality checks
 
@@ -56,10 +64,4 @@ npm test
 npm run build
 ```
 
-The tests cover shared realtime validation, binary chunk encoding, upload limits, and direct conversation key behavior. Browser-level WebRTC tests require two browser clients and configured signaling/STUN/TURN infrastructure; run the manual acceptance flow in `docs/architecture.md` before publishing a demo.
-
-## Resume material (edit with measured results)
-
-- Built a TypeScript chat app combining WebRTC data channels with Socket.IO signaling and durable Postgres history, including reconnect and offline delivery paths.
-- Designed authorization-aware group and file-sharing flows with short-lived Cloudinary download URLs and a four-member P2P mesh limit.
-- Measured WebRTC connection success, TURN relay usage, and file-transfer completion across **[N]** test sessions; replace the bracketed value only after running the test.
+The tests cover routing, group capacity, binary file transfer, shared validation and timeline deduplication. For live WebRTC, follow the [browser demo](docs/architecture.md#demo-and-measurement) with two or more accounts.

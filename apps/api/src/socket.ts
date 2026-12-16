@@ -1,90 +1,74 @@
-import type { PrismaClient } from "@prisma/client";
 import type { DefaultEventsMap, Server, Socket } from "socket.io";
-import { chatMessageSchema, signalingSchema, type ClientToServerEvents, type ServerToClientEvents } from "@peerchat/contracts";
+import { signalingSchema, type ClientToServerEvents, type ServerToClientEvents } from "@peerchat/contracts";
 import type { AuthUser } from "./auth.js";
+import { membersOf } from "./db.js";
 
-type SocketData = { user: AuthUser };
-type InterServerEvents = DefaultEventsMap;
-export type PeerChatServer = Server<ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData>;
-type TypedSocket = Socket<ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData>;
-const roomForConversation = (id: string) => `conversation:${id}`;
-const roomForUser = (id: string) => `user:${id}`;
-const activeMemberWhere = (conversationId: string, userId: string) => ({ id: conversationId, archivedAt: null, memberships: { some: { userId } } });
+type SocketData = { user: AuthUser; active?: string; requested?: string };
+export type PeerChatServer = Server<ClientToServerEvents, ServerToClientEvents, DefaultEventsMap, SocketData>;
+type PeerSocket = Socket<ClientToServerEvents, ServerToClientEvents, DefaultEventsMap, SocketData>;
+export const userRoom = (id: string) => `user:${id}`;
+const chatRoom = (id: string) => `chat:${id}`;
 
-export function attachSocketHandlers(io: PeerChatServer, prisma: PrismaClient) {
+// Only browsers currently viewing this conversation negotiate channels.
+function viewers(io: PeerChatServer, id: string) {
+  const sockets = io.sockets.adapter.rooms.get(chatRoom(id)) ?? [];
+  return Array.from(sockets, (key) => io.sockets.sockets.get(key)!).filter(Boolean);
+}
+
+function leave(socket: PeerSocket) {
+  const { active, user } = socket.data;
+  if (!active) return;
+  socket.data.active = undefined;
+  socket.to(chatRoom(active)).emit("peer:left", { conversationId: active, userId: user.id });
+  void socket.leave(chatRoom(active));
+}
+
+export function revoke(io: PeerChatServer, conversationId: string, ids: string[], reason: "removed" | "archived") {
+  for (const socket of viewers(io, conversationId)) {
+    if (ids.includes(socket.data.user.id)) leave(socket);
+  }
+  io.to(ids.map(userRoom)).emit("conversation:revoked", { conversationId, reason });
+}
+
+export function attachSocketHandlers(io: PeerChatServer) {
   io.on("connection", (socket) => {
-    const s = socket as TypedSocket;
-    const user = s.data.user;
-    void s.join(roomForUser(user.id));
-    void prisma.membership.findMany({ where: { userId: user.id }, select: { conversationId: true } }).then((memberships) => {
-      memberships.forEach(({ conversationId }) => io.to(roomForConversation(conversationId)).emit("presence:update", { userId: user.id, online: true }));
-    }).catch((error) => console.error("presence lookup failed", error));
+    const userId = socket.data.user.id;
+    void socket.join(userRoom(userId));
 
-    s.on("conversation:join", async ({ conversationId }, ack) => {
+    socket.on("conversation:join", async (payload, ack) => {
+      const id = payload?.conversationId;
+      if (typeof ack !== "function" || typeof id !== "string") return;
+      const refused = { ok: false, peers: [] };
+      socket.data.requested = id;
       try {
-        const membership = await prisma.conversation.findFirst({ where: activeMemberWhere(conversationId, user.id), select: { id: true } });
-        if (!membership) return ack({ ok: false, error: "You are not a member of this conversation." });
-        await s.join(roomForConversation(conversationId));
-        const members = await prisma.membership.findMany({ where: { conversationId }, select: { userId: true } });
-        await Promise.all(members.filter((member) => member.userId !== user.id).map(async ({ userId }) => {
-          const sockets = await io.in(roomForUser(userId)).fetchSockets();
-          if (sockets.length) {
-            s.emit("presence:update", { userId, online: true });
-            s.to(roomForConversation(conversationId)).emit("presence:update", { userId: user.id, online: true });
-          }
-        }));
-        ack({ ok: true });
-      } catch { ack({ ok: false, error: "Could not join this conversation." }); }
+        await membersOf(id, userId);
+        if (!socket.connected || socket.data.requested !== id) return ack(refused);
+        leave(socket);
+        const peers = viewers(io, id);
+        // Limit each account to one browser in the mesh for this chat.
+        if (peers.some((peer) => peer.data.user.id === userId)) return ack(refused);
+        socket.data.active = id;
+        void socket.join(chatRoom(id));
+        ack({ ok: true, peers: peers.map((s) => s.data.user.id) });
+      } catch {
+        ack(refused);
+      }
     });
 
-    s.on("conversation:leave", ({ conversationId }) => {
-      if (typeof conversationId === "string") void s.leave(roomForConversation(conversationId));
+    socket.on("conversation:leave", (payload) => {
+      const id = payload?.conversationId;
+      if (socket.data.requested === id) socket.data.requested = undefined;
+      if (socket.data.active === id) leave(socket);
     });
+    socket.on("disconnecting", () => leave(socket));
 
-    s.on("rtc:signal", async (payload) => {
-      try {
-        if (!payload || typeof payload.conversationId !== "string" || typeof payload.toUserId !== "string") return;
-        const signal = signalingSchema.safeParse(payload.signal);
-        if (!signal.success) return;
-        const sender = await prisma.conversation.findFirst({ where: activeMemberWhere(payload.conversationId, user.id), select: { id: true } });
-        const recipient = await prisma.conversation.findFirst({ where: activeMemberWhere(payload.conversationId, payload.toUserId), select: { id: true } });
-        if (!sender || !recipient || !s.rooms.has(roomForConversation(payload.conversationId))) return;
-        io.to(roomForUser(payload.toUserId)).emit("rtc:signal", { conversationId: payload.conversationId, fromUserId: user.id, signal: signal.data });
-      } catch (error) { console.error("signaling relay failed", error); }
-    });
-
-    s.on("message:fallback", async (payload) => {
-      try {
-        if (!payload || !Array.isArray(payload.toUserIds) || payload.toUserIds.length > 4) return;
-        const membership = await prisma.conversation.findFirst({ where: activeMemberWhere(payload.conversationId, user.id), select: { id: true } });
-        const message = await prisma.message.findUnique({ where: { id: payload.messageId }, include: { sender: { select: { displayName: true } } } });
-        if (!membership || !message || message.senderId !== user.id || message.conversationId !== payload.conversationId) return;
-        const recipients = [...new Set(payload.toUserIds)].filter((id: string) => id !== user.id);
-        const valid = await prisma.membership.findMany({ where: { conversationId: payload.conversationId, conversation: { is: { archivedAt: null } }, userId: { in: recipients } }, select: { userId: true } });
-        const allowed = new Set(valid.map((entry) => entry.userId));
-        const envelope = chatMessageSchema.parse({ id: message.id, conversationId: message.conversationId, senderId: user.id, senderName: message.sender.displayName, text: message.text, createdAt: message.createdAt.toISOString(), delivery: "SOCKET" });
-        const deliveredTo = recipients.filter((id) => allowed.has(id));
-        deliveredTo.forEach((id) => io.to(roomForUser(id)).emit("message:fallback", envelope));
-        console.log(JSON.stringify({ level: "info", event: "message.socket_fallback", conversationId: payload.conversationId, recipientCount: deliveredTo.length }));
-      } catch (error) { console.error("message fallback failed", error); }
-    });
-
-    s.on("attachment:refresh", async ({ conversationId, attachmentId }) => {
-      try {
-        const attachment = await prisma.attachment.findUnique({ where: { id: attachmentId } });
-        const member = await prisma.conversation.findFirst({ where: activeMemberWhere(conversationId, user.id), select: { id: true } });
-        if (!member || !attachment || attachment.conversationId !== conversationId || attachment.uploaderId !== user.id) return;
-        io.to(roomForConversation(conversationId)).emit("attachment:new", { id: attachment.id, conversationId, uploaderId: attachment.uploaderId, storage: attachment.storage, name: attachment.name, mimeType: attachment.mimeType, size: attachment.size, createdAt: attachment.createdAt.toISOString() });
-      } catch (error) { console.error("attachment notification failed", error); }
-    });
-
-    s.on("disconnect", async () => {
-      try {
-        const sockets = await io.in(roomForUser(user.id)).fetchSockets();
-        if (sockets.length) return;
-        const memberships = await prisma.membership.findMany({ where: { userId: user.id }, select: { conversationId: true } });
-        memberships.forEach(({ conversationId }) => io.to(roomForConversation(conversationId)).emit("presence:update", { userId: user.id, online: false }));
-      } catch (error) { console.error("presence disconnect failed", error); }
+    socket.on("rtc:signal", (payload) => {
+      if (!payload?.conversationId || payload.conversationId !== socket.data.active || payload.toUserId === userId)
+        return;
+      const signal = signalingSchema.safeParse(payload.signal);
+      if (!signal.success) return;
+      const peer = viewers(io, payload.conversationId).find((s) => s.data.user.id === payload.toUserId);
+      peer?.emit("rtc:signal", { conversationId: payload.conversationId, fromUserId: userId, signal: signal.data });
     });
   });
 }

@@ -1,178 +1,291 @@
-import type { ChatMessage, RtcEnvelope, SignalingPayload } from "@peerchat/contracts";
-import { rtcEnvelopeSchema } from "@peerchat/contracts";
+import {
+  rtcEnvelopeSchema,
+  type Attachment,
+  type ChatMessage,
+  type ClientToServerEvents,
+  type RtcEnvelope,
+  type ServerToClientEvents,
+  type Signal,
+  type SignalingPayload
+} from "@peerchat/contracts";
 import { io, type Socket } from "socket.io-client";
-import { API_URL, getSessionToken } from "./api";
-import { encodeBytes } from "./transfer";
+import { API_URL, api, getSessionToken } from "./api";
+import { BUFFER_LIMIT, IncomingFile, streamFile } from "./transfer";
 
-type Peer = { pc: RTCPeerConnection; channel?: RTCDataChannel; conversationId: string; userId: string; pendingCandidates: RTCIceCandidateInit[] };
-type AttachmentNotice = { id: string; conversationId: string; uploaderId: string; storage: "PEER" | "CLOUDINARY"; name: string; mimeType: string; size: number; createdAt: string };
-type Callbacks = { onEnvelope: (conversationId: string, fromUserId: string, envelope: RtcEnvelope) => void; onPresence: (userId: string, online: boolean) => void; onSocketMessage: (message: ChatMessage) => void; onAttachment: (attachment: AttachmentNotice) => void; onMembers: (conversationId: string, memberIds: string[]) => void; onRevoked: (conversationId: string, reason: "removed" | "archived") => void; onStatus: (connected: boolean) => void };
+type Callbacks = {
+  onStatus: (connected: boolean) => void;
+  onPeers: (connected: string[]) => void;
+  onMessage: (message: ChatMessage, via: "P2P" | "SOCKET") => void;
+  onFile: (file: Attachment, data?: Blob) => void;
+  onUpdate: () => void;
+  onRevoked: ServerToClientEvents["conversation:revoked"];
+};
+
+type Peer = {
+  pc: RTCPeerConnection;
+  candidates: RTCIceCandidateInit[];
+  channel?: RTCDataChannel;
+  file?: IncomingFile;
+  timeout?: number;
+};
+
+function send(channel: RTCDataChannel | undefined, envelope: RtcEnvelope) {
+  if (channel?.readyState !== "open" || channel.bufferedAmount > BUFFER_LIMIT) return false;
+  try {
+    channel.send(JSON.stringify(envelope));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export class PeerMesh {
-  socket: Socket;
-  peers = new Map<string, Peer>();
-  iceServers: RTCIceServer[] = [];
-  userId: string;
-  callbacks: Callbacks;
-  ready: Promise<void>;
-  joined = new Map<string, string[]>();
-  private offersInFlight = new Set<string>();
+  private socket: Socket<ServerToClientEvents, ClientToServerEvents>;
+  private peers = new Map<string, Peer>();
+  private active?: string;
+  private iceServers: RTCIceServer[] = [];
+  private ready: Promise<void>;
+  private receipts = new Map<string, (peer: string) => void>();
 
-  constructor(userId: string, callbacks: Callbacks) {
-    this.userId = userId;
-    this.callbacks = callbacks;
-    this.socket = io(import.meta.env.VITE_SOCKET_URL ?? API_URL, { auth: { token: getSessionToken() }, reconnection: true, reconnectionDelayMax: 10000 });
-    this.socket.on("connect", () => callbacks.onStatus(true));
-    this.socket.on("disconnect", () => callbacks.onStatus(false));
-    this.socket.on("rtc:signal", (payload: { conversationId: string; fromUserId: string; signal: SignalingPayload }) => void this.onSignal(payload));
-    this.socket.on("presence:update", (payload: { userId: string; online: boolean }) => callbacks.onPresence(payload.userId, payload.online));
-    this.socket.on("message:fallback", callbacks.onSocketMessage);
-    this.socket.on("attachment:new", callbacks.onAttachment);
-    this.socket.on("conversation:members", (payload: { conversationId: string; memberIds: string[] }) => callbacks.onMembers(payload.conversationId, payload.memberIds));
-    this.socket.on("conversation:revoked", (payload: { conversationId: string; reason: "removed" | "archived" }) => { this.leave(payload.conversationId); callbacks.onRevoked(payload.conversationId, payload.reason); });
-    this.socket.on("connect", () => { for (const [conversationId, peerIds] of this.joined) void this.join(conversationId, peerIds); });
-    this.ready = fetch(`${API_URL}/api/ice-config`, { headers: { Authorization: `Bearer ${getSessionToken() ?? ""}` } }).then((res) => res.json()).then((data) => { this.iceServers = data.iceServers ?? []; }).catch(() => {});
+  constructor(private events: Callbacks) {
+    this.ready = api<{ iceServers: RTCIceServer[] }>("/ice-config", { signal: AbortSignal.timeout(5000) })
+      .then((data) => {
+        this.iceServers = data.iceServers;
+      })
+      .catch(() => {});
+    this.socket = io(import.meta.env.VITE_SOCKET_URL ?? API_URL, {
+      auth: { token: getSessionToken() },
+      reconnectionDelayMax: 10000
+    });
+    this.socket.on("connect", () => {
+      events.onStatus(true);
+      if (this.active) void this.join(this.active);
+    });
+    this.socket.on("disconnect", () => {
+      this.reset();
+      events.onStatus(false);
+    });
+    this.socket.on("conversation:updated", events.onUpdate);
+    this.socket.on("conversation:revoked", (payload) => {
+      if (this.active === payload.conversationId) this.leave();
+      events.onRevoked(payload);
+    });
+    this.socket.on("message:fallback", (message) => events.onMessage(message, "SOCKET"));
+    this.socket.on("attachment:new", (file) => events.onFile(file));
+    this.socket.on("peer:left", ({ conversationId, userId }) => {
+      if (conversationId === this.active) this.drop(userId);
+    });
+    this.socket.on("rtc:signal", (payload) => void this.receiveSignal(payload));
   }
 
-  private key(conversationId: string, userId: string) { return `${conversationId}:${userId}`; }
-  async join(conversationId: string, peerIds: string[]) {
-    const peers = [...new Set(peerIds)].filter((id) => id !== this.userId);
-    this.joined.set(conversationId, peers);
+  // The newest viewer offers to everyone already present. No pair offers twice.
+  async join(id: string) {
+    this.active = id;
+    if (!this.socket.connected) return;
+    const socketId = this.socket.id;
     await this.ready;
-    await new Promise<void>((resolve) => this.socket.emit("conversation:join", { conversationId }, () => resolve()));
-    this.connectPeers(conversationId, peers);
+    if (this.active !== id || this.socket.id !== socketId || !window.RTCPeerConnection) return;
+    this.socket.emit("conversation:join", { conversationId: id }, ({ ok, peers }) => {
+      if (ok && this.active === id) for (const userId of peers) void this.offer(id, userId);
+    });
   }
 
-  connectPeers(conversationId: string, peerIds: string[]) {
-    const peers = [...new Set(peerIds)].filter((id) => id !== this.userId);
-    for (const peerId of peers) {
-      const peer = this.makePeer(conversationId, peerId);
-      const id = this.key(conversationId, peerId);
-      if (this.userId.localeCompare(peerId) >= 0 || peer.pc.localDescription || this.offersInFlight.has(id)) continue;
-      this.offersInFlight.add(id);
-      void peer.pc.createOffer().then(async (offer) => {
-        if (this.peers.get(id) !== peer || peer.pc.signalingState !== "stable") return;
-        await peer.pc.setLocalDescription(offer);
-        this.signal(conversationId, peerId, { kind: "offer", sdp: peer.pc.localDescription });
-      }).catch((error) => console.warn("WebRTC offer failed", error)).finally(() => this.offersInFlight.delete(id));
-    }
+  private report() {
+    this.events.onPeers(
+      [...this.peers].filter(([, peer]) => peer.channel?.readyState === "open").map(([id]) => id)
+    );
+  }
+  private drop(id: string) {
+    const peer = this.peers.get(id);
+    if (!peer) return;
+    this.peers.delete(id);
+    window.clearTimeout(peer.timeout);
+    peer.file = undefined;
+    peer.pc.close();
+    this.report();
+  }
+  private reset() {
+    for (const id of this.peers.keys()) this.drop(id);
+  }
+  leave() {
+    if (this.active && this.socket.connected)
+      this.socket.emit("conversation:leave", { conversationId: this.active });
+    this.active = undefined;
+    this.reset();
+  }
+  close() {
+    this.leave();
+    this.socket.removeAllListeners();
+    this.socket.disconnect();
   }
 
-  leave(conversationId: string) {
-    this.joined.delete(conversationId);
-    this.socket.emit("conversation:leave", { conversationId });
-    for (const [key, peer] of this.peers) if (peer.conversationId === conversationId) { peer.pc.close(); this.peers.delete(key); this.offersInFlight.delete(key); }
+  private signal(conversationId: string, toUserId: string, signal: SignalingPayload) {
+    if (this.active === conversationId && this.socket.connected)
+      this.socket.emit("rtc:signal", { conversationId, toUserId, signal });
   }
-
-  reconcile(conversationId: string, peerIds: string[]) {
-    const allowed = new Set(peerIds);
-    for (const [key, peer] of this.peers) if (peer.conversationId === conversationId && !allowed.has(peer.userId)) { peer.pc.close(); this.peers.delete(key); }
-    void this.join(conversationId, peerIds);
-  }
-
-  private makePeer(conversationId: string, userId: string): Peer {
-    const id = this.key(conversationId, userId);
-    const old = this.peers.get(id);
-    if (old) return old;
+  private peer(room: string, id: string): Peer {
+    const existing = this.peers.get(id);
+    if (existing) return existing;
     const pc = new RTCPeerConnection({ iceServers: this.iceServers });
-    const peer: Peer = { pc, conversationId, userId, pendingCandidates: [] };
+    const peer: Peer = { pc, candidates: [] };
     this.peers.set(id, peer);
-    pc.onicecandidate = ({ candidate }) => { if (candidate) this.signal(conversationId, userId, { kind: "candidate", candidate }); };
-    pc.ondatachannel = ({ channel }) => this.bindChannel(peer, channel);
-    pc.onconnectionstatechange = () => {
-      console.info(JSON.stringify({ event: "rtc.connection_state", conversationId, peerId: userId, state: pc.connectionState }));
-      if (["failed", "closed"].includes(pc.connectionState)) { pc.close(); this.peers.delete(id); }
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate && this.peers.get(id) === peer) this.signal(room, id, { kind: "candidate", candidate });
     };
-    if (this.userId.localeCompare(userId) < 0) this.bindChannel(peer, pc.createDataChannel("peerchat", { ordered: true }));
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed" && this.peers.get(id) === peer) this.drop(id);
+    };
+    pc.ondatachannel = ({ channel }) => this.bind(room, id, peer, channel);
     return peer;
   }
+  private async offer(room: string, id: string) {
+    try {
+      const peer = this.peer(room, id);
+      this.bind(room, id, peer, peer.pc.createDataChannel("peerchat", { ordered: true }));
+      await peer.pc.setLocalDescription();
+      this.signal(room, id, { kind: "offer", sdp: peer.pc.localDescription!.sdp });
+    } catch {
+      this.drop(id);
+    }
+  }
+  private async receiveSignal({ conversationId: room, fromUserId: id, signal }: Signal) {
+    if (room !== this.active) return;
+    try {
+      const { pc, candidates } = this.peer(room, id);
+      if (signal.kind === "candidate") {
+        const candidate = signal.candidate;
+        if (pc.remoteDescription) await pc.addIceCandidate(candidate);
+        else candidates.push(candidate);
+        return;
+      }
+      await pc.setRemoteDescription({ type: signal.kind, sdp: signal.sdp });
+      for (const candidate of candidates.splice(0)) await pc.addIceCandidate(candidate);
+      if (signal.kind === "offer") {
+        await pc.setLocalDescription();
+        this.signal(room, id, { kind: "answer", sdp: pc.localDescription!.sdp });
+      }
+    } catch {
+      if (this.active === room && signal.kind !== "candidate") this.drop(id);
+    }
+  }
 
-  private bindChannel(peer: Peer, channel: RTCDataChannel) {
+  private expireIdleFile(peer: Peer) {
+    window.clearTimeout(peer.timeout);
+    peer.timeout = window.setTimeout(() => {
+      peer.file = undefined;
+    }, 120000);
+  }
+  private bind(room: string, id: string, peer: Peer, channel: RTCDataChannel) {
     peer.channel = channel;
     channel.binaryType = "arraybuffer";
-    channel.onmessage = (event) => {
-      if (typeof event.data !== "string") return;
+    channel.onopen = () => this.report();
+    channel.onclose = () => {
+      if (this.peers.get(id) === peer) this.drop(id);
+    };
+    channel.onmessage = ({ data }) => {
+      if (this.peers.get(id) !== peer || room !== this.active) return;
+      if (data instanceof ArrayBuffer) {
+        if (!peer.file?.append(data)) peer.file = undefined;
+        else this.expireIdleFile(peer);
+        return;
+      }
+      let envelope: RtcEnvelope;
       try {
-        const parsed = rtcEnvelopeSchema.safeParse(JSON.parse(event.data));
-        if (parsed.success) this.callbacks.onEnvelope(peer.conversationId, peer.userId, parsed.data);
-      } catch { /* Drop malformed peer data. */ }
+        envelope = rtcEnvelopeSchema.parse(JSON.parse(data));
+      } catch {
+        return;
+      }
+      switch (envelope.type) {
+        case "received":
+          this.receipts.get(envelope.id)?.(id);
+          break;
+        case "chat":
+          if (envelope.message.senderId !== id || envelope.message.conversationId !== room) return;
+          this.events.onMessage(envelope.message, "P2P");
+          send(channel, { type: "received", id: envelope.message.id });
+          break;
+        case "file-start":
+          peer.file = new IncomingFile(envelope);
+          this.expireIdleFile(peer);
+          break;
+        case "file-complete": {
+          window.clearTimeout(peer.timeout);
+          const file = peer.file;
+          peer.file = undefined;
+          const blob = file?.finish(envelope.transferId);
+          if (!file || !blob) return;
+          const { name, mimeType, size, transferId } = file.meta;
+          this.events.onFile(
+            {
+              id: transferId,
+              conversationId: room,
+              uploaderId: id,
+              name,
+              mimeType,
+              size,
+              storage: "PEER",
+              createdAt: new Date().toISOString()
+            },
+            blob
+          );
+          send(channel, { type: "received", id: transferId });
+          break;
+        }
+      }
     };
   }
 
-  private signal(conversationId: string, toUserId: string, signal: SignalingPayload) { this.socket.emit("rtc:signal", { conversationId, toUserId, signal }); }
+  private waitForReceipts(id: string, targets: string[], timeout: number) {
+    if (!targets.length) return Promise.resolve<string[]>([]);
+    return new Promise<string[]>((resolve) => {
+      const received = new Set<string>();
+      const finish = () => {
+        clearTimeout(timer);
+        this.receipts.delete(id);
+        resolve([...received]);
+      };
+      const timer = setTimeout(finish, timeout);
+      this.receipts.set(id, (peer) => {
+        if (targets.includes(peer)) received.add(peer);
+        if (received.size === targets.length) finish();
+      });
+    });
+  }
 
-  private async onSignal(payload: { conversationId: string; fromUserId: string; signal: SignalingPayload }) {
-    const peer = this.makePeer(payload.conversationId, payload.fromUserId);
-    const { signal } = payload;
+  sendMessage(message: ChatMessage, targets: string[]) {
+    if (this.active !== message.conversationId) return Promise.resolve<string[]>([]);
+    const start = performance.now();
+    const sent = targets.filter((id) => send(this.peers.get(id)?.channel, { type: "chat", message }));
+    return this.waitForReceipts(message.id, sent, 500).then((confirmed) => {
+      if (import.meta.env.DEV && confirmed.length > 0 && confirmed.length === targets.length)
+        console.debug("PeerChat WebRTC receipt round trip (ms)", (performance.now() - start).toFixed(1));
+      return confirmed;
+    });
+  }
+
+  async sendFile(
+    room: string,
+    targets: string[],
+    file: File,
+    transferId: string,
+    progress: (bytes: number) => void
+  ) {
+    if (this.active !== room || !targets.length) return false;
+    const channels: RTCDataChannel[] = [];
+    for (const id of targets) {
+      const channel = this.peers.get(id)?.channel;
+      if (channel?.readyState !== "open") return false;
+      channels.push(channel);
+    }
     try {
-      if (signal.kind === "offer") {
-        await peer.pc.setRemoteDescription(signal.sdp as RTCSessionDescriptionInit);
-        await this.flushCandidates(peer);
-        const answer = await peer.pc.createAnswer();
-        await peer.pc.setLocalDescription(answer);
-        this.signal(payload.conversationId, payload.fromUserId, { kind: "answer", sdp: peer.pc.localDescription });
-      } else if (signal.kind === "answer") {
-        await peer.pc.setRemoteDescription(signal.sdp as RTCSessionDescriptionInit);
-        await this.flushCandidates(peer);
-      } else {
-        const candidate = signal.candidate as RTCIceCandidateInit;
-        if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(candidate);
-        else peer.pendingCandidates.push(candidate);
-      }
-    } catch (error) { console.warn("WebRTC negotiation failed", error); }
-  }
-
-  private async flushCandidates(peer: Peer) {
-    const pending = peer.pendingCandidates.splice(0);
-    for (const candidate of pending) await peer.pc.addIceCandidate(candidate);
-  }
-
-  send(conversationId: string, targetIds: string[], envelope: RtcEnvelope) {
-    const sent = new Set<string>();
-    const data = JSON.stringify(envelope);
-    for (const id of targetIds) {
-      const channel = this.peers.get(this.key(conversationId, id))?.channel;
-      if (channel?.readyState === "open" && channel.bufferedAmount < 512 * 1024) { channel.send(data); sent.add(id); }
+      const start = { type: "file-start", transferId, name: file.name, mimeType: file.type, size: file.size };
+      for (const channel of channels) channel.send(JSON.stringify(start));
+      await streamFile(file, channels, progress);
+      for (const channel of channels) channel.send(JSON.stringify({ type: "file-complete", transferId }));
+      const received = await this.waitForReceipts(transferId, targets, 15000);
+      return received.length === targets.length;
+    } catch {
+      return false;
     }
-    return sent;
   }
-
-  async sendFile(conversationId: string, targetIds: string[], file: File, progress: (sentBytes: number) => void) {
-    const eligible = targetIds.filter((id) => this.peers.get(this.key(conversationId, id))?.channel?.readyState === "open");
-    const failed = targetIds.filter((id) => !eligible.includes(id));
-    if (eligible.length === 0) return { sentTo: [] as string[], failed };
-    const transferId = crypto.randomUUID();
-    const chunkBytes = 12 * 1024;
-    const total = Math.ceil(file.size / chunkBytes);
-    const start: RtcEnvelope = { type: "file-start", transferId, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size, chunks: total };
-    const channels = eligible.map((id) => this.peers.get(this.key(conversationId, id))!.channel!);
-    channels.forEach((channel) => channel.send(JSON.stringify(start)));
-    let sent = 0;
-    for (let index = 0; index < total; index++) {
-      const bytes = new Uint8Array(await file.slice(index * chunkBytes, (index + 1) * chunkBytes).arrayBuffer());
-      const envelope: RtcEnvelope = { type: "file-chunk", transferId, index, data: encodeBytes(bytes) };
-      const encoded = JSON.stringify(envelope);
-      for (const channel of channels) {
-        while (channel.bufferedAmount > 512 * 1024 && channel.readyState === "open") {
-          channel.bufferedAmountLowThreshold = 256 * 1024;
-          await new Promise<void>((resolve) => {
-            const finish = () => { window.clearTimeout(timer); channel.removeEventListener("bufferedamountlow", finish); channel.removeEventListener("close", finish); resolve(); };
-            const timer = window.setTimeout(finish, 15000);
-            channel.addEventListener("bufferedamountlow", finish, { once: true });
-            channel.addEventListener("close", finish, { once: true });
-          });
-          if (channel.readyState !== "open" || channel.bufferedAmount > 512 * 1024) return { sentTo: eligible, failed: targetIds };
-        }
-        if (channel.readyState !== "open") return { sentTo: eligible, failed: targetIds };
-        channel.send(encoded);
-      }
-      sent += bytes.length;
-      progress(sent);
-    }
-    const complete: RtcEnvelope = { type: "file-complete", transferId };
-    channels.forEach((channel) => channel.send(JSON.stringify(complete)));
-    return { sentTo: eligible, failed };
-  }
-
-  close() { this.peers.forEach(({ pc }) => pc.close()); this.peers.clear(); this.socket.disconnect(); }
 }

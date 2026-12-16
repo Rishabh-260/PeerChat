@@ -3,8 +3,14 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "scripts": { "dev": "vite --host 0.0.0.0", "build": "tsc -b && vite build", "typecheck": "tsc -b --pretty false", "test": "vitest run src" },
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc -b --pretty false",
+    "test": "vitest run src"
+  },
   "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
     "@peerchat/contracts": "1.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "lucide-react": "^0.468.0",
@@ -13,5 +19,10 @@
     "socket.io-client": "^4.8.1",
     "zod": "^3.24.2"
   },
-  "devDependencies": { "@types/react": "^18.3.18", "@types/react-dom": "^18.3.5", "vite": "^6.1.0", "vitest": "^5.0.2" }
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "vite": "^6.1.0",
+    "vitest": "^5.0.2"
+  }
 }

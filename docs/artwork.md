@@ -1,0 +1,9 @@
+# PeerChat illustration
+
+The sign-in and welcome screens share [coast.webp](../apps/web/public/coast.webp). The built-in OpenAI image generation tool created the original image. The web asset uses WebP compression. [mark.svg](../apps/web/public/mark.svg) is a separate vector icon.
+
+## Generation prompt
+
+```text
+Use case: illustration-story. A beautiful original hand-painted vertical poster illustration, almost square portrait ratio 4:5. Full-bleed visual for a chat app. NO typography, lettering, logos, interface devices, borders, or watermarks. A single elegant bright white folded paper airplane, large and clearly recognizable (about 30% of image width) soars diagonally toward the upper right at center x 55%, y 34%, in a deep azure blue summer sky. Show the folded planes of the paper with rich periwinkle shadows and warm lit edges. A single delicate white dashed flight trail makes a whimsical big looping curl from the left edge up to the TAIL of the plane. Luminous creamy billowing cumulus clouds with apricot blush edges frame the sky at the sides. Sweeping panorama below of a sparkling blue sea with sun glitter, very distant layered hazy blue headlands, and a Mediterranean coastal village with red tile roofs hugging the cliffs at the right. Rich shadowed ink blue shrubs and pines in the immediate foreground along the bottom with a scattering of small bright orange poppies near the edges. Keep the lower left quarter dark navy foliage with low detail so it can take a white caption later. A sense of freedom and breeze. Exquisite painterly anime background art with gouache texture and confident graphic shapes, vivid cobalt and sky blues, sophisticated travel poster composition and atmospheric perspective, warm golden afternoon sunlight. Focal point the one origami paper plane, not a real airplane. No people.
+```

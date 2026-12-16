@@ -10,11 +10,14 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run src",
     "db:generate": "prisma generate",
-    "db:migrate": "prisma migrate dev",
-    "db:deploy": "prisma migrate deploy"
+    "db:migrate": "node scripts/migrate.mjs dev",
+    "db:deploy": "node scripts/migrate.mjs deploy",
+    "db:status": "node scripts/migrate.mjs status"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "@peerchat/contracts": "1.0.0",
+    "@prisma/adapter-neon": "^6.19.3",
     "@prisma/client": "^6.3.1",
     "bcryptjs": "^2.4.3",
     "cloudinary": "^2.5.1",
@@ -26,6 +29,7 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "socket.io": "^4.8.1",
+    "ws": "^8.21.3",
     "zod": "^3.24.2"
   },
   "devDependencies": {
@@ -35,6 +39,7 @@
     "@types/express": "^4.17.21",
     "@types/jsonwebtoken": "^9.0.7",
     "@types/node": "^22.13.4",
+    "@types/ws": "^8.18.2",
     "prisma": "^6.3.1",
     "tsx": "^4.19.3",
     "vitest": "^5.0.2"
